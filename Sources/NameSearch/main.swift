@@ -1,0 +1,1147 @@
+import SwiftUI
+import AppKit
+import CoreTransferable
+import UniformTypeIdentifiers
+
+// MARK: - Models
+
+struct SearchItem: Identifiable, Hashable {
+    let url: URL
+    let name: String
+    let isDirectory: Bool
+    let modified: Date?
+    let size: Int64?
+    let volumeName: String
+    let kind: String
+    var id: String { url.path }
+}
+
+struct VolumeInfo: Identifiable, Hashable {
+    let url: URL
+    let name: String
+    let isLocal: Bool
+    var included: Bool
+    var id: String { url.path }
+}
+
+enum SortOrder: String, CaseIterable, Identifiable {
+    case name = "ファイル名"
+    case size = "サイズ"
+    case modified = "更新日"
+    case volume = "ボリューム名"
+    case kind = "種類"
+    var id: String { rawValue }
+
+    var defaultAscending: Bool {
+        switch self {
+        case .name, .volume, .kind: return true
+        case .size, .modified: return false
+        }
+    }
+
+    var alignment: Alignment {
+        switch self {
+        case .size, .modified: return .trailing
+        case .name, .volume, .kind: return .leading
+        }
+    }
+
+    var minWidth: Double {
+        switch self {
+        case .name: return 80
+        case .modified: return 16
+        case .volume, .size, .kind: return 12
+        }
+    }
+}
+
+enum NameMatchMode: String, CaseIterable, Identifiable {
+    case contains = "を含む"
+    case prefix = "で始まる"
+    case suffix = "で終わる"
+    var id: String { rawValue }
+}
+
+struct SearchOptions {
+    var includeHidden = false
+    var matchPath = false
+    var nameMatchMode: NameMatchMode = .contains
+    var extensionFilter = ""
+}
+
+// MARK: - Search engine (no index, walk every time)
+
+enum SearchEngine {
+    static let excludedDirNames: Set<String> = [
+        ".Trash", "node_modules", ".git", "DerivedData", "CoreSimulator"
+    ]
+    static let maxResults = 10_000
+
+    static let locale = Locale(identifier: "ja_JP")
+
+    static func normalize(_ s: String) -> String {
+        s.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
+                  locale: locale)
+    }
+
+    static func normalizedExtensionFilter(_ raw: String) -> String {
+        normalize(raw.trimmingCharacters(in: .whitespaces)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".")))
+    }
+
+    static func makeItem(url: URL, tokens: [String], extFilter: String,
+                         options: SearchOptions) -> SearchItem? {
+        let name = url.lastPathComponent
+        // Extension filter (exact match, AND with the name condition)
+        if !extFilter.isEmpty, normalize(url.pathExtension) != extFilter {
+            return nil
+        }
+        // Name condition applies to the base name without extension
+        let baseName = url.deletingPathExtension().lastPathComponent
+        if options.matchPath {
+            let target = url.deletingLastPathComponent().path + "/" + baseName
+            let normalized = normalize(target)
+            for token in tokens where !normalized.contains(token) {
+                return nil
+            }
+        } else {
+            let normalized = normalize(baseName)
+            for token in tokens {
+                let matched: Bool
+                switch options.nameMatchMode {
+                case .contains: matched = normalized.contains(token)
+                case .prefix: matched = normalized.hasPrefix(token)
+                case .suffix: matched = normalized.hasSuffix(token)
+                }
+                if !matched { return nil }
+            }
+        }
+        let values = try? url.resourceValues(forKeys: [
+            .isDirectoryKey, .contentModificationDateKey, .fileSizeKey,
+            .volumeLocalizedNameKey, .localizedTypeDescriptionKey
+        ])
+        let volumeName: String
+        if url.path.hasPrefix("/Volumes/") {
+            volumeName = url.pathComponents.dropFirst(2).first ?? "不明"
+        } else {
+            volumeName = values?.volumeLocalizedName ?? "内蔵"
+        }
+        return SearchItem(
+            url: url,
+            name: name,
+            isDirectory: values?.isDirectory ?? false,
+            modified: values?.contentModificationDate,
+            size: values?.fileSize.map(Int64.init),
+            volumeName: volumeName,
+            kind: values?.localizedTypeDescription
+                ?? (url.pathExtension.isEmpty ? "書類" : url.pathExtension)
+        )
+    }
+
+    /// Expand a root into work units two levels deep so that large trees
+    /// (~/Library, SMB shares) can be walked in parallel.
+    /// Entries seen during expansion are matched immediately.
+    static func collectUnits(root: URL, tokens: [String], extFilter: String, options: SearchOptions,
+                             into matches: inout [SearchItem],
+                             scanned: inout Int, denied: inout Int) -> [URL] {
+        var units: [URL] = []
+        func expand(_ dir: URL, depth: Int) {
+            let fm = FileManager.default
+            var opts: FileManager.DirectoryEnumerationOptions = []
+            if !options.includeHidden { opts.insert(.skipsHiddenFiles) }
+            guard let children = try? fm.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: opts) else {
+                denied += 1
+                return
+            }
+            for child in children {
+                if Task.isCancelled { return }
+                scanned += 1
+                if let item = makeItem(url: child, tokens: tokens, extFilter: extFilter, options: options) {
+                    matches.append(item)
+                }
+                let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                let isDir = values?.isDirectory ?? false
+                let isLink = values?.isSymbolicLink ?? false
+                guard isDir, !isLink else { continue }
+                if excludedDirNames.contains(child.lastPathComponent) { continue }
+                // 起動ボリューム直下のシステム領域と重複経路は走査しない
+                if dir.path == "/",
+                   ["Volumes", "System", "private", "dev", "home", "net", "cores"]
+                    .contains(child.lastPathComponent) { continue }
+                if child.pathExtension == "app" || child.pathExtension == "photoslibrary" { continue }
+                if depth < 2 {
+                    expand(child, depth: depth + 1)
+                } else {
+                    units.append(child)
+                }
+            }
+        }
+        expand(root, depth: 1)
+        return units
+    }
+
+    static func walk(unit: URL, tokens: [String], extFilter: String, options: SearchOptions,
+                     onBatch: @escaping @MainActor ([SearchItem], Int, Int) -> Void) async {
+        var batch: [SearchItem] = []
+        var scanned = 0
+        var denied = 0
+        var lastFlush = Date()
+
+        func flush() async {
+            if batch.isEmpty && scanned == 0 && denied == 0 { return }
+            let b = batch, s = scanned, d = denied
+            batch = []; scanned = 0; denied = 0
+            lastFlush = Date()
+            await onBatch(b, s, d)
+        }
+
+        let fm = FileManager.default
+        var opts: FileManager.DirectoryEnumerationOptions = [.skipsPackageDescendants]
+        if !options.includeHidden { opts.insert(.skipsHiddenFiles) }
+        guard let enumerator = fm.enumerator(
+            at: unit,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: opts,
+            errorHandler: { _, _ in
+                denied += 1
+                return true
+            }) else {
+            await onBatch([], 0, 1)
+            return
+        }
+
+        for case let url as URL in enumerator {
+            if Task.isCancelled { return }
+            scanned += 1
+            if excludedDirNames.contains(url.lastPathComponent),
+               (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
+                enumerator.skipDescendants()
+                continue
+            }
+            if let item = makeItem(url: url, tokens: tokens, extFilter: extFilter, options: options) {
+                batch.append(item)
+            }
+            if batch.count >= 200
+                || (scanned & 0xFF == 0 && Date().timeIntervalSince(lastFlush) > 0.25) {
+                await flush()
+            }
+        }
+        await flush()
+    }
+
+    static func search(query: String, roots: [URL], options: SearchOptions,
+                       onBatch: @escaping @MainActor ([SearchItem], Int, Int) -> Void) async {
+        let tokens = query.split(whereSeparator: { $0.isWhitespace })
+            .map { normalize(String($0)) }
+        let extFilter = normalizedExtensionFilter(options.extensionFilter)
+        guard !tokens.isEmpty
+                || !options.extensionFilter.trimmingCharacters(in: .whitespaces).isEmpty
+        else { return }
+
+        var initialMatches: [SearchItem] = []
+        var scanned = 0
+        var denied = 0
+        var units: [URL] = []
+        for root in roots {
+            units += collectUnits(root: root, tokens: tokens, extFilter: extFilter, options: options,
+                                  into: &initialMatches, scanned: &scanned, denied: &denied)
+            if Task.isCancelled { return }
+        }
+        await onBatch(initialMatches, scanned, denied)
+
+        // Walk units with at most 8 in flight (SMB-friendly); a slow unit
+        // does not stall the next batch the way fixed chunks would.
+        await withTaskGroup(of: Void.self) { group in
+            var index = 0
+            while index < min(8, units.count) {
+                let unit = units[index]
+                group.addTask {
+                    await walk(unit: unit, tokens: tokens, extFilter: extFilter, options: options, onBatch: onBatch)
+                }
+                index += 1
+            }
+            for await _ in group {
+                if Task.isCancelled { group.cancelAll(); return }
+                if index < units.count {
+                    let unit = units[index]
+                    group.addTask {
+                        await walk(unit: unit, tokens: tokens, extFilter: extFilter, options: options, onBatch: onBatch)
+                    }
+                    index += 1
+                }
+            }
+        }
+    }
+}
+
+// MARK: - View model
+
+@MainActor
+final class SearchModel: ObservableObject {
+    @Published var results: [SearchItem] = []
+    @Published var isSearching = false
+    @Published var statusText = ""
+    @Published var truncated = false
+    private(set) var resultsByID: [String: SearchItem] = [:]
+
+    private var task: Task<Void, Never>?
+    private var scannedCount = 0
+    private var deniedCount = 0
+    private var startTime = Date()
+    var sortOrder: SortOrder = .modified
+    var sortAscending = false
+
+    func start(query: String, roots: [URL], options: SearchOptions) {
+        task?.cancel()
+        results = []
+        resultsByID = [:]
+        scannedCount = 0
+        deniedCount = 0
+        truncated = false
+        let trimmed = query.trimmingCharacters(in: .whitespaces)
+        let hasExtension = !options.extensionFilter
+            .trimmingCharacters(in: .whitespaces).isEmpty
+        guard (!trimmed.isEmpty || hasExtension), !roots.isEmpty else {
+            isSearching = false
+            statusText = roots.isEmpty ? "検索範囲が選ばれていません" : ""
+            return
+        }
+        isSearching = true
+        startTime = Date()
+        statusText = "検索中…"
+        task = Task { [weak self] in
+            await SearchEngine.search(query: trimmed, roots: roots, options: options) { batch, scanned, denied in
+                self?.append(batch: batch, scanned: scanned, denied: denied)
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.isSearching = false
+            self.sortResults()
+            let elapsed = Date().timeIntervalSince(self.startTime)
+            var text = String(format: "%d件 / 走査 %d件 / %.1f秒",
+                              self.results.count, self.scannedCount, elapsed)
+            if self.deniedCount > 0 { text += " / 読めなかった場所 \(self.deniedCount)件" }
+            if self.truncated { text += " / 上限\(SearchEngine.maxResults)件で打ち切り" }
+            self.statusText = text
+        }
+    }
+
+    private func append(batch: [SearchItem], scanned: Int, denied: Int) {
+        if truncated { return }
+        scannedCount += scanned
+        deniedCount += denied
+        if !batch.isEmpty {
+            if results.count + batch.count > SearchEngine.maxResults {
+                let room = max(0, SearchEngine.maxResults - results.count)
+                let kept = Array(batch.prefix(room))
+                results.append(contentsOf: kept)
+                for item in kept { resultsByID[item.id] = item }
+                truncated = true
+                task?.cancel()
+                isSearching = false
+                sortResults()
+            } else {
+                results.append(contentsOf: batch)
+                for item in batch { resultsByID[item.id] = item }
+            }
+        }
+        if isSearching {
+            statusText = "検索中… \(results.count)件 / 走査 \(scannedCount)件"
+        }
+    }
+
+    func sortResults() {
+        let ascending = sortAscending
+        func ordered<T: Comparable>(_ a: T, _ b: T) -> Bool {
+            ascending ? a < b : a > b
+        }
+        switch sortOrder {
+        case .modified:
+            results.sort { ordered($0.modified ?? .distantPast, $1.modified ?? .distantPast) }
+        case .name:
+            results.sort {
+                let cmp = $0.name.localizedStandardCompare($1.name)
+                return ascending ? cmp == .orderedAscending : cmp == .orderedDescending
+            }
+        case .size:
+            results.sort { ordered($0.size ?? -1, $1.size ?? -1) }
+        case .volume:
+            sortByString(ascending) { $0.volumeName }
+        case .kind:
+            sortByString(ascending) { $0.kind }
+        }
+    }
+
+    private func sortByString(_ ascending: Bool, key: (SearchItem) -> String) {
+        results.sort {
+            let cmp = key($0).localizedStandardCompare(key($1))
+            if cmp != .orderedSame {
+                return ascending ? cmp == .orderedAscending : cmp == .orderedDescending
+            }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+    }
+
+    /// Move items to Trash. On network volumes this may delete immediately.
+    /// Returns (succeeded, failed) counts and removes succeeded items from results.
+    func trashItems(_ items: [SearchItem]) -> (Int, Int) {
+        var succeededIDs: Set<String> = []
+        var failed = 0
+        for item in items {
+            do {
+                try FileManager.default.trashItem(at: item.url, resultingItemURL: nil)
+                succeededIDs.insert(item.id)
+            } catch {
+                failed += 1
+            }
+        }
+        results.removeAll { succeededIDs.contains($0.id) }
+        for id in succeededIDs { resultsByID[id] = nil }
+        statusText = failed == 0
+            ? "\(succeededIDs.count)件をゴミ箱へ移しました"
+            : "\(succeededIDs.count)件をゴミ箱へ移し、\(failed)件は失敗しました"
+        return (succeededIDs.count, failed)
+    }
+
+    func cancel() {
+        task?.cancel()
+        isSearching = false
+    }
+}
+
+// MARK: - Volumes
+
+func mountedVolumes() -> [VolumeInfo] {
+    let fm = FileManager.default
+    guard let entries = try? fm.contentsOfDirectory(
+        at: URL(fileURLWithPath: "/Volumes"),
+        includingPropertiesForKeys: [.volumeIsLocalKey, .volumeLocalizedNameKey, .isSymbolicLinkKey],
+        options: [.skipsHiddenFiles]) else { return [] }
+    var volumes: [VolumeInfo] = []
+    for entry in entries {
+        let values = try? entry.resourceValues(forKeys: [
+            .volumeIsLocalKey, .volumeLocalizedNameKey, .isSymbolicLinkKey
+        ])
+        if values?.isSymbolicLink == true {
+            // 起動ボリューム（Macintosh HD -> /）はローカルとして個別表示
+            let dest = entry.resolvingSymlinksInPath()
+            if dest.path == "/" {
+                volumes.append(VolumeInfo(
+                    url: URL(fileURLWithPath: "/"),
+                    name: entry.lastPathComponent,
+                    isLocal: true,
+                    included: true
+                ))
+            }
+            continue
+        }
+        let isLocal = values?.volumeIsLocal ?? true
+        volumes.append(VolumeInfo(
+            url: entry,
+            name: values?.volumeLocalizedName ?? entry.lastPathComponent,
+            isLocal: isLocal,
+            included: false
+        ))
+    }
+    return volumes.sorted {
+        if $0.isLocal != $1.isLocal { return $0.isLocal }
+        if ($0.url.path == "/") != ($1.url.path == "/") { return $0.url.path == "/" }
+        return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+    }
+}
+
+// MARK: - UI
+
+struct ContentView: View {
+    @StateObject private var model = SearchModel()
+    @State private var query = ""
+    @State private var includeNetwork: Bool
+    @State private var volumes: [VolumeInfo] = []
+    @State private var options = SearchOptions()
+    @State private var sortOrder: SortOrder = .modified
+    @State private var sortAscending = false
+    @State private var selection: Set<String> = []
+    @State private var showDeleteConfirmation = false
+    @State private var pendingDeleteItems: [SearchItem] = []
+    @State private var extensionQuery = ""
+    @State private var nameWidth: Double
+    @State private var volumeWidth: Double
+    @State private var sizeWidth: Double
+    @State private var dateWidth: Double
+    @State private var trailingSpace: Double
+    @State private var kindWidth: Double
+    @State private var columnOrder: [SortOrder]
+    @State private var draggingColumn: SortOrder?
+    @State private var dragStartOrder: [SortOrder]?
+    @State private var debounceTask: Task<Void, Never>?
+    @State private var savedVolumeIncluded: [String: Bool]
+    @FocusState private var searchFocused: Bool
+
+    init() {
+        let settings = SettingsStore.load()
+        _includeNetwork = State(initialValue: settings.includeNetwork)
+        _options = State(initialValue: SearchOptions(
+            includeHidden: settings.includeHidden,
+            matchPath: settings.matchPath,
+            nameMatchMode: NameMatchMode(rawValue: settings.nameMatchModeRaw == "含む" ? "を含む" : settings.nameMatchModeRaw) ?? .contains
+        ))
+        _sortOrder = State(initialValue: SortOrder(rawValue: settings.sortOrderRaw) ?? .modified)
+        _sortAscending = State(initialValue: settings.sortAscending)
+        _savedVolumeIncluded = State(initialValue: settings.volumeIncluded)
+        _nameWidth = State(initialValue: settings.nameWidth)
+        _volumeWidth = State(initialValue: settings.volumeWidth)
+        _sizeWidth = State(initialValue: settings.sizeWidth)
+        _dateWidth = State(initialValue: settings.dateWidth)
+        _trailingSpace = State(initialValue: settings.trailingSpace)
+        _kindWidth = State(initialValue: settings.kindWidth)
+        let savedOrder = settings.columnOrderRaw.compactMap { SortOrder(rawValue: $0) }
+        let missing = SortOrder.allCases.filter { !savedOrder.contains($0) }
+        _columnOrder = State(initialValue: savedOrder + missing)
+    }
+
+    private var roots: [URL] {
+        var roots = volumes.filter { $0.isLocal && $0.included }.map(\.url)
+        if includeNetwork {
+            roots += volumes.filter { !$0.isLocal }.map(\.url)
+        }
+        return roots
+    }
+
+    private var selectedItems: [SearchItem] {
+        selection.compactMap { model.resultsByID[$0] }
+    }
+
+    var body: some View {
+        let selected = selectedItems
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("ファイル名で検索（拡張子を除く、スペース区切りでAND）", text: $query)
+                    .textFieldStyle(.plain)
+                    .font(.title3)
+                    .focused($searchFocused)
+                    .onSubmit { openSelectedOrFirst() }
+                Picker("", selection: $options.nameMatchMode) {
+                    ForEach(NameMatchMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 220)
+                TextField("拡張子", text: $extensionQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 90)
+                    .onSubmit { openSelectedOrFirst() }
+                if model.isSearching {
+                    ProgressView().controlSize(.small)
+                    Button("中止") { model.cancel() }
+                }
+            }
+            .padding(12)
+
+            Divider()
+
+            HStack(spacing: 14) {
+                ForEach($volumes) { $volume in
+                    if volume.isLocal {
+                        Toggle(volume.name, isOn: $volume.included)
+                    }
+                }
+                if volumes.contains(where: { !$0.isLocal }) {
+                    Toggle("ネットワーク", isOn: $includeNetwork)
+                }
+                Button {
+                    refreshVolumes()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .help("マウント中のボリュームを再読み込み")
+                Spacer()
+                Toggle("隠しファイル", isOn: $options.includeHidden)
+                Toggle("パスも対象", isOn: $options.matchPath)
+            }
+            .toggleStyle(.checkbox)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+
+            Divider()
+
+            GeometryReader { geometry in
+            HStack(spacing: 8) {
+                ForEach(Array(columnOrder.enumerated()), id: \.element) { index, column in
+                    headerCell(column)
+                    if index < columnOrder.count - 1 {
+                        let next = columnOrder[index + 1]
+                        columnDivider(left: widthBinding(for: column),
+                                      right: widthBinding(for: next),
+                                      leftMin: column.minWidth, rightMin: next.minWidth)
+                    }
+                }
+                columnDivider(left: widthBinding(for: columnOrder.last ?? .modified),
+                              right: $trailingSpace,
+                              leftMin: (columnOrder.last ?? .modified).minWidth, rightMin: 0)
+                Color.clear.frame(width: trailingSpace, height: 1)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .frame(width: geometry.size.width, alignment: .leading)
+            .clipped()
+            }
+            .frame(height: 22)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+
+            Divider()
+
+            List(model.results, selection: $selection) { item in
+                ResultRow(item: item, columnOrder: columnOrder,
+                          widths: columnOrder.map { widthBinding(for: $0).wrappedValue },
+                          trailingSpace: trailingSpace)
+                    .equatable()
+                    .draggable(containerItemID: item.id)
+                    .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 12))
+            }
+            .contextMenu(forSelectionType: String.self) { ids in
+                let items = ids.compactMap { model.resultsByID[$0] }
+                Button("開く") { items.forEach(open) }
+                Button("Finderに表示") { reveal(items) }
+                Button("パスをコピー") { copyPaths(items) }
+                Divider()
+                Button("削除", role: .destructive) {
+                    pendingDeleteItems = items
+                    showDeleteConfirmation = true
+                }
+            } primaryAction: { ids in
+                if let id = ids.first, let item = model.resultsByID[id] {
+                    open(item)
+                }
+            }
+            .dragContainer(for: DraggedFile.self) { ids in
+                ids.compactMap { model.resultsByID[$0] }
+                    .map { DraggedFile(url: $0.url) }
+            }
+            .dragContainerSelection(Array(selection))
+            .listStyle(.plain)
+            .environment(\.defaultMinListRowHeight, 1)
+
+            Divider()
+
+            HStack(spacing: 12) {
+                Text(model.statusText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if !selection.isEmpty {
+                    Text("\(selection.count)件選択中")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("開く") { selected.forEach(open) }
+                    .disabled(selected.isEmpty)
+                Button("Finderに表示") { reveal(selected) }
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(selected.isEmpty)
+                Button("パスをコピー") { copyPaths(selected) }
+                    .disabled(selected.isEmpty)
+                Button(role: .destructive) {
+                    pendingDeleteItems = selected
+                    showDeleteConfirmation = true
+                } label: {
+                    Text("削除")
+                }
+                .keyboardShortcut(.delete, modifiers: .command)
+                .disabled(selected.isEmpty)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+        .frame(minWidth: 760, minHeight: 480)
+        .confirmationDialog(
+            "\(pendingDeleteItems.count)件をゴミ箱へ移しますか？",
+            isPresented: $showDeleteConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("ゴミ箱へ移す", role: .destructive) {
+                let items = pendingDeleteItems
+                pendingDeleteItems = []
+                selection.subtract(items.map(\.id))
+                _ = model.trashItems(items)
+            }
+            Button("キャンセル", role: .cancel) {}
+        } message: {
+            Text("ネットワークボリューム上のファイルは、ゴミ箱を経由せず即座に削除される場合があります。")
+        }
+        .onAppear {
+            model.sortOrder = sortOrder
+            model.sortAscending = sortAscending
+            refreshVolumes()
+            searchFocused = true
+        }
+        .onChange(of: query) { scheduleSearch(save: false) }
+        .onChange(of: extensionQuery) { scheduleSearch(save: false) }
+        .onChange(of: options.nameMatchMode) { scheduleSearch() }
+        .onChange(of: volumes) { scheduleSearch() }
+        .onChange(of: includeNetwork) { scheduleSearch() }
+        .onChange(of: options.includeHidden) { scheduleSearch() }
+        .onChange(of: options.matchPath) { scheduleSearch() }
+        .onChange(of: sortOrder) {
+            sortAscending = sortOrder.defaultAscending
+            model.sortOrder = sortOrder
+            model.sortAscending = sortAscending
+            saveSettings()
+            if !model.isSearching { model.sortResults() }
+        }
+        .onChange(of: sortAscending) {
+            model.sortAscending = sortAscending
+            saveSettings()
+            if !model.isSearching { model.sortResults() }
+        }
+    }
+
+
+    @ViewBuilder
+    private func headerCell(_ column: SortOrder) -> some View {
+        Group {
+            if column == .name {
+                HStack(spacing: 8) {
+                    Color.clear.frame(width: 20, height: 1)
+                    columnHeader(column, alignment: .leading,
+                                 width: max(0, nameWidth - 28))
+                }
+                .frame(width: nameWidth, alignment: .leading)
+            } else {
+                columnHeader(column, alignment: column.alignment,
+                             width: widthBinding(for: column).wrappedValue)
+            }
+        }
+        .opacity(draggingColumn == column ? 0.4 : 1)
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 6, coordinateSpace: .global)
+                .onChanged { value in
+                    if dragStartOrder == nil {
+                        dragStartOrder = columnOrder
+                        draggingColumn = column
+                    }
+                    guard let startOrder = dragStartOrder,
+                          let from = startOrder.firstIndex(of: column) else { return }
+                    // Column pitch: width + divider(6) + spacing(8+8)
+                    var remaining = value.translation.width
+                    var to = from
+                    if remaining > 0 {
+                        while to < startOrder.count - 1 {
+                            let pitch = widthBinding(for: startOrder[to + 1]).wrappedValue + 22
+                            if remaining < pitch / 2 { break }
+                            remaining -= pitch
+                            to += 1
+                        }
+                    } else {
+                        while to > 0 {
+                            let pitch = widthBinding(for: startOrder[to - 1]).wrappedValue + 22
+                            if -remaining < pitch / 2 { break }
+                            remaining += pitch
+                            to -= 1
+                        }
+                    }
+                    var newOrder = startOrder
+                    newOrder.move(fromOffsets: IndexSet(integer: from),
+                                  toOffset: to > from ? to + 1 : to)
+                    if newOrder != columnOrder {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            columnOrder = newOrder
+                        }
+                    }
+                }
+                .onEnded { _ in
+                    draggingColumn = nil
+                    dragStartOrder = nil
+                    saveSettings()
+                }
+        )
+    }
+
+    private func widthBinding(for column: SortOrder) -> Binding<Double> {
+        switch column {
+        case .name: return $nameWidth
+        case .volume: return $volumeWidth
+        case .size: return $sizeWidth
+        case .modified: return $dateWidth
+        case .kind: return $kindWidth
+        }
+    }
+
+    private func columnDivider(left: Binding<Double>, right: Binding<Double>,
+                               leftMin: Double, rightMin: Double) -> some View {
+        ColumnDivider(leftWidth: left, rightWidth: right,
+                      leftMin: leftMin, rightMin: rightMin) {
+            saveSettings()
+        }
+    }
+
+    private func columnHeader(_ order: SortOrder, alignment: Alignment, width: Double) -> some View {
+        Button {
+            if sortOrder == order {
+                sortAscending.toggle()
+            } else {
+                sortOrder = order
+            }
+        } label: {
+            HStack(spacing: 2) {
+                Text(order.rawValue)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if sortOrder == order {
+                    Image(systemName: sortAscending ? "chevron.up" : "chevron.down")
+                        .font(.caption2)
+                        .fixedSize()
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(sortOrder == order ? .primary : .secondary)
+            .frame(width: width, alignment: alignment)
+            .clipped()
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func refreshVolumes() {
+        let previous = Dictionary(uniqueKeysWithValues: volumes.map { ($0.id, $0.included) })
+        volumes = mountedVolumes().map { volume in
+            var v = volume
+            if let included = previous[volume.id] ?? savedVolumeIncluded[volume.id] {
+                v.included = included
+            }
+            return v
+        }
+    }
+
+    private func saveSettings() {
+        var volumeIncluded = savedVolumeIncluded
+        for volume in volumes { volumeIncluded[volume.id] = volume.included }
+        savedVolumeIncluded = volumeIncluded
+        SettingsStore.save(AppSettings(
+            includeNetwork: includeNetwork,
+            includeHidden: options.includeHidden,
+            matchPath: options.matchPath,
+            sortOrderRaw: sortOrder.rawValue,
+            sortAscending: sortAscending,
+            volumeIncluded: volumeIncluded,
+            nameMatchModeRaw: options.nameMatchMode.rawValue,
+            nameWidth: nameWidth,
+            volumeWidth: volumeWidth,
+            sizeWidth: sizeWidth,
+            dateWidth: dateWidth,
+            trailingSpace: trailingSpace,
+            kindWidth: kindWidth,
+            columnOrderRaw: columnOrder.map(\.rawValue)
+        ))
+    }
+
+    private func scheduleSearch(save: Bool = true) {
+        if save { saveSettings() }
+        debounceTask?.cancel()
+        debounceTask = Task {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            if Task.isCancelled { return }
+            selection = []
+            var searchOptions = options
+            searchOptions.extensionFilter = extensionQuery
+            model.start(query: query, roots: roots, options: searchOptions)
+        }
+    }
+
+    private func openSelectedOrFirst() {
+        if let item = selectedItems.first ?? model.results.first { open(item) }
+    }
+
+    private func open(_ item: SearchItem) {
+        NSWorkspace.shared.open(item.url)
+    }
+
+    private func reveal(_ items: [SearchItem]) {
+        NSWorkspace.shared.activateFileViewerSelecting(items.map(\.url))
+    }
+
+    private func copyPaths(_ items: [SearchItem]) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(items.map(\.url.path).joined(separator: "\n"),
+                                       forType: .string)
+    }
+}
+
+@main
+struct NameSearchApp: App {
+    var body: some Scene {
+        WindowGroup("NameSearch") {
+            ContentView()
+        }
+    }
+}
+
+// MARK: - Settings persistence (drafted by Qwen4, reviewed by Muse)
+
+struct AppSettings: Codable {
+    var includeNetwork: Bool
+    var includeHidden: Bool
+    var matchPath: Bool
+    var sortOrderRaw: String
+    var sortAscending: Bool
+    var volumeIncluded: [String: Bool]
+    var nameMatchModeRaw: String
+    var nameWidth: Double
+    var volumeWidth: Double
+    var sizeWidth: Double
+    var dateWidth: Double
+    var trailingSpace: Double
+    var kindWidth: Double
+    var columnOrderRaw: [String]
+
+    init(
+        includeNetwork: Bool = true,
+        includeHidden: Bool = false,
+        matchPath: Bool = false,
+        sortOrderRaw: String = "更新日",
+        sortAscending: Bool = false,
+        volumeIncluded: [String: Bool] = [:],
+        nameMatchModeRaw: String = "を含む",
+        nameWidth: Double = 420,
+        volumeWidth: Double = 110,
+        sizeWidth: Double = 80,
+        dateWidth: Double = 150,
+        trailingSpace: Double = 0,
+        kindWidth: Double = 140,
+        columnOrderRaw: [String] = ["ファイル名", "ボリューム名", "サイズ", "更新日", "種類"]
+    ) {
+        self.includeNetwork = includeNetwork
+        self.includeHidden = includeHidden
+        self.matchPath = matchPath
+        self.sortOrderRaw = sortOrderRaw
+        self.sortAscending = sortAscending
+        self.volumeIncluded = volumeIncluded
+        self.nameMatchModeRaw = nameMatchModeRaw
+        self.nameWidth = nameWidth
+        self.volumeWidth = volumeWidth
+        self.sizeWidth = sizeWidth
+        self.dateWidth = dateWidth
+        self.trailingSpace = trailingSpace
+        self.kindWidth = kindWidth
+        self.columnOrderRaw = columnOrderRaw
+    }
+
+    // Older saved settings may lack newer keys; fall back per-key.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        includeNetwork = try container.decodeIfPresent(Bool.self, forKey: .includeNetwork) ?? true
+        includeHidden = try container.decodeIfPresent(Bool.self, forKey: .includeHidden) ?? false
+        matchPath = try container.decodeIfPresent(Bool.self, forKey: .matchPath) ?? false
+        sortOrderRaw = try container.decodeIfPresent(String.self, forKey: .sortOrderRaw) ?? "更新日"
+        sortAscending = try container.decodeIfPresent(Bool.self, forKey: .sortAscending) ?? false
+        volumeIncluded = try container.decodeIfPresent([String: Bool].self, forKey: .volumeIncluded) ?? [:]
+        nameMatchModeRaw = try container.decodeIfPresent(String.self, forKey: .nameMatchModeRaw) ?? "を含む"
+        nameWidth = try container.decodeIfPresent(Double.self, forKey: .nameWidth) ?? 420
+        volumeWidth = try container.decodeIfPresent(Double.self, forKey: .volumeWidth) ?? 110
+        sizeWidth = try container.decodeIfPresent(Double.self, forKey: .sizeWidth) ?? 80
+        dateWidth = try container.decodeIfPresent(Double.self, forKey: .dateWidth) ?? 150
+        trailingSpace = try container.decodeIfPresent(Double.self, forKey: .trailingSpace) ?? 0
+        kindWidth = try container.decodeIfPresent(Double.self, forKey: .kindWidth) ?? 140
+        columnOrderRaw = try container.decodeIfPresent([String].self, forKey: .columnOrderRaw)
+            ?? ["ファイル名", "ボリューム名", "サイズ", "更新日", "種類"]
+    }
+}
+
+enum SettingsStore {
+    static let key = "NameSearchSettings"
+
+    // 保存済みJSONを読み込む。失敗時は既定値を返す
+    static func load() -> AppSettings {
+        guard let data = UserDefaults.standard.data(forKey: key) else {
+            return AppSettings()
+        }
+        return (try? JSONDecoder().decode(AppSettings.self, from: data)) ?? AppSettings()
+    }
+
+    // JSON化して保存。エンコード失敗は無視する
+    static func save(_ settings: AppSettings) {
+        guard let data = try? JSONEncoder().encode(settings) else { return }
+        UserDefaults.standard.set(data, forKey: key)
+    }
+}
+
+// MARK: - Resizable column divider
+//
+// Columns are laid out left to right with fixed widths, so every divider
+// position is determined by the widths left of it. Dragging a divider by
+// dx exchanges width between its two neighbouring columns only:
+//
+//     leftWidth  = startLeft  + dx
+//     rightWidth = startRight - dx
+//
+// The total width never changes, so no other divider moves. dx is clamped
+// so neither column goes below its minimum. The last divider's right
+// neighbour is the trailing empty space (minimum 0).
+// Translation is measured in global coordinates; in the divider's own
+// coordinate space the origin moves as widths change, which would feed
+// back into the translation.
+
+struct ColumnDivider: View {
+    @Binding var leftWidth: Double
+    @Binding var rightWidth: Double
+    let leftMin: Double
+    let rightMin: Double
+    let onEnded: () -> Void
+    @State private var startLeft: Double?
+    @State private var startRight: Double?
+
+    var body: some View {
+        Rectangle()
+            .fill(Color.secondary.opacity(0.35))
+            .frame(width: 1, height: 14)
+            .frame(width: 6)
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                if hovering {
+                    NSCursor.resizeLeftRight.push()
+                } else {
+                    NSCursor.pop()
+                }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                    .onChanged { value in
+                        if startLeft == nil {
+                            startLeft = leftWidth
+                            startRight = rightWidth
+                        }
+                        let startL = startLeft ?? leftWidth
+                        let startR = startRight ?? rightWidth
+                        let dx = min(startR - rightMin,
+                                     max(leftMin - startL, value.translation.width))
+                        leftWidth = startL + dx
+                        rightWidth = startR - dx
+                    }
+                    .onEnded { _ in
+                        startLeft = nil
+                        startRight = nil
+                        onEnded()
+                    }
+            )
+    }
+}
+
+// MARK: - Date format (fixed yyyy/MM/dd HH:mm)
+
+private let finderDateFormatter: DateFormatter = {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "ja_JP")
+    formatter.dateFormat = "yyyy/MM/dd HH:mm"
+    return formatter
+}()
+
+func finderDateString(_ date: Date) -> String {
+    finderDateFormatter.string(from: date)
+}
+
+private let byteCountFormatter: ByteCountFormatter = {
+    let formatter = ByteCountFormatter()
+    formatter.countStyle = .file
+    return formatter
+}()
+
+func fileSizeString(_ bytes: Int64) -> String {
+    byteCountFormatter.string(fromByteCount: bytes)
+}
+
+// MARK: - Icon cache
+
+enum IconCache {
+    private static var cache: [String: NSImage] = [:]
+    private static let lock = NSLock()
+
+    static func icon(for item: SearchItem) -> NSImage {
+        // Apps and packages have individual icons; everything else
+        // shares one icon per extension (folders share one too).
+        let ext = item.url.pathExtension.lowercased()
+        if ext == "app" || item.url.pathExtension == "photoslibrary" {
+            return NSWorkspace.shared.icon(forFile: item.url.path)
+        }
+        let key = item.isDirectory ? "<folder>" : ext
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = cache[key] { return cached }
+        let icon = NSWorkspace.shared.icon(forFile: item.url.path)
+        cache[key] = icon
+        return icon
+    }
+}
+
+// MARK: - Result row (Equatable so selection changes do not redraw every row)
+
+struct ResultRow: View, Equatable {
+    let item: SearchItem
+    let columnOrder: [SortOrder]
+    let widths: [Double]
+    let trailingSpace: Double
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ForEach(Array(columnOrder.enumerated()), id: \.element) { index, column in
+                cell(column, width: widths[index])
+                Color.clear.frame(width: 6, height: 1)
+            }
+            Color.clear.frame(width: trailingSpace, height: 1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .clipped()
+    }
+
+    @ViewBuilder
+    private func cell(_ column: SortOrder, width: Double) -> some View {
+        switch column {
+        case .name:
+            HStack(spacing: 8) {
+                Image(nsImage: IconCache.icon(for: item))
+                    .resizable()
+                    .frame(width: 20, height: 20)
+                Text(item.name)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .frame(width: width, alignment: .leading)
+            .clipped()
+        case .volume:
+            caption(item.volumeName, width: width, alignment: .leading)
+        case .size:
+            caption(item.isDirectory || item.size == nil ? "—" : fileSizeString(item.size!),
+                    width: width, alignment: .trailing)
+        case .modified:
+            caption(item.modified.map(finderDateString) ?? "—",
+                    width: width, alignment: .trailing)
+        case .kind:
+            caption(item.kind, width: width, alignment: .leading)
+        }
+    }
+
+    private func caption(_ text: String, width: Double, alignment: Alignment) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .frame(width: width, alignment: alignment)
+    }
+}
+
+// MARK: - Dragged file payload
+
+struct DraggedFile: Identifiable, Transferable {
+    let url: URL
+    var id: String { url.path }
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(exportedContentType: .item) { file in
+            SentTransferredFile(file.url, allowAccessingOriginalFile: true)
+        }
+        ProxyRepresentation(exporting: \.url)
+    }
+}
