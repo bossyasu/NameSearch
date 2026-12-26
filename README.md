@@ -47,6 +47,7 @@ that this is plenty.
   the boot volume
 - Result cap of 10,000; shows scanned count, elapsed time, and the
   number of unreadable locations
+- UI in English, or Japanese when the preferred language is Japanese
 
 ## Requirements
 
@@ -126,6 +127,7 @@ NameSearchは索引を作らない。検索のたびにその場で走査する�
   アプリと写真ライブラリの内部（パッケージ自体は結果に出る）、
   起動ボリューム直下のシステム領域と重複経路
 - 結果上限10,000件、走査件数・経過時間・読めなかった場所の数を表示
+- UIは英語、優先言語が日本語の環境では日本語
 
 ## 要件
 

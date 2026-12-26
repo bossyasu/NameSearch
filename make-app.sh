@@ -7,6 +7,7 @@ swift build -c release
 APP="NameSearch.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/Resources/en.lproj" "$APP/Contents/Resources/ja.lproj"
 cp ".build/release/NameSearch" "$APP/Contents/MacOS/NameSearch"
 
 # Build AppIcon.icns from icon.png (1024x1024) if present
@@ -41,6 +42,13 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <string>0.6</string>
     <key>CFBundleVersion</key>
     <string>1</string>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>en</string>
+        <string>ja</string>
+    </array>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>NSHighResolutionCapable</key>

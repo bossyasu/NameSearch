@@ -1,6 +1,17 @@
 import SwiftUI
 import AppKit
 
+// UI language: Japanese when the preferred language is Japanese,
+// English otherwise. Raw values of SortOrder/NameMatchMode stay
+// Japanese because they are persisted settings keys.
+enum L10n {
+    static let isJapanese = Locale.preferredLanguages.first?
+        .hasPrefix("ja") ?? false
+    static func t(_ ja: String, _ en: String) -> String {
+        isJapanese ? ja : en
+    }
+}
+
 // MARK: - Models
 
 struct SearchItem: Identifiable, Hashable {
@@ -32,6 +43,16 @@ enum SortOrder: String, CaseIterable, Identifiable {
     case kind = "種類"
     var id: String { rawValue }
 
+    var displayName: String {
+        switch self {
+        case .name: return L10n.t("ファイル名", "Name")
+        case .size: return L10n.t("サイズ", "Size")
+        case .modified: return L10n.t("更新日", "Date Modified")
+        case .volume: return L10n.t("パス", "Path")
+        case .kind: return L10n.t("種類", "Kind")
+        }
+    }
+
     var defaultAscending: Bool {
         switch self {
         case .name, .volume, .kind: return true
@@ -49,7 +70,7 @@ enum SortOrder: String, CaseIterable, Identifiable {
     private static let minWidths: [SortOrder: Double] = {
         var widths: [SortOrder: Double] = [:]
         for column in SortOrder.allCases {
-            let labelWidth = (column.rawValue as NSString)
+            let labelWidth = (column.displayName as NSString)
                 .size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width
             let chevronAllowance: Double = 14
             let iconOffset: Double = column == .name ? 28 : 0
@@ -64,6 +85,13 @@ enum NameMatchMode: String, CaseIterable, Identifiable {
     case prefix = "で始まる"
     case suffix = "で終わる"
     var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .contains: return L10n.t("を含む", "Contains")
+        case .prefix: return L10n.t("で始まる", "Starts With")
+        case .suffix: return L10n.t("で終わる", "Ends With")
+        }
+    }
 }
 
 struct SearchOptions {
@@ -137,7 +165,7 @@ enum SearchEngine {
             size: values?.fileSize.map(Int64.init),
             parentPath: url.deletingLastPathComponent().path,
             kind: values?.localizedTypeDescription
-                ?? (url.pathExtension.isEmpty ? "書類" : url.pathExtension),
+                ?? (url.pathExtension.isEmpty ? L10n.t("書類", "Document") : url.pathExtension),
             id: url.path
         )
     }
@@ -316,12 +344,12 @@ final class SearchModel: ObservableObject {
             .trimmingCharacters(in: .whitespaces).isEmpty
         guard (!trimmed.isEmpty || hasExtension), !roots.isEmpty else {
             isSearching = false
-            statusText = roots.isEmpty ? "検索範囲が選ばれていません" : ""
+            statusText = roots.isEmpty ? L10n.t("検索範囲が選ばれていません", "No search scope selected") : ""
             return
         }
         isSearching = true
         startTime = Date()
-        statusText = "検索中…"
+        statusText = L10n.t("検索中…", "Searching…")
         task = Task { [weak self] in
             await SearchEngine.search(query: trimmed, roots: roots, options: options) { batch, scanned, denied in
                 self?.append(batch: batch, scanned: scanned, denied: denied)
@@ -330,10 +358,10 @@ final class SearchModel: ObservableObject {
             self.isSearching = false
             self.sortResults()
             let elapsed = Date().timeIntervalSince(self.startTime)
-            var text = String(format: "%d件 / 走査 %d件 / %.1f秒",
+            var text = String(format: L10n.t("%d件 / 走査 %d件 / %.1f秒", "%d items / scanned %d / %.1fs"),
                               self.results.count, self.scannedCount, elapsed)
-            if self.deniedCount > 0 { text += " / 読めなかった場所 \(self.deniedCount)件" }
-            if self.truncated { text += " / 上限\(SearchEngine.maxResults)件で打ち切り" }
+            if self.deniedCount > 0 { text += L10n.t(" / 読めなかった場所 \(self.deniedCount)件", " / \(self.deniedCount) unreadable") }
+            if self.truncated { text += L10n.t(" / 上限\(SearchEngine.maxResults)件で打ち切り", " / truncated at \(SearchEngine.maxResults)") }
             self.statusText = text
         }
     }
@@ -358,7 +386,7 @@ final class SearchModel: ObservableObject {
             }
         }
         if isSearching {
-            statusText = "検索中… \(results.count)件 / 走査 \(scannedCount)件"
+            statusText = L10n.t("検索中… \(results.count)件 / 走査 \(scannedCount)件", "Searching… \(results.count) items / scanned \(scannedCount)")
         }
     }
 
@@ -415,8 +443,8 @@ final class SearchModel: ObservableObject {
         results.removeAll { succeededIDs.contains($0.id) }
         for id in succeededIDs { resultsByID[id] = nil }
         statusText = failed == 0
-            ? "\(succeededIDs.count)件をゴミ箱へ移しました"
-            : "\(succeededIDs.count)件をゴミ箱へ移し、\(failed)件は失敗しました"
+            ? L10n.t("\(succeededIDs.count)件をゴミ箱へ移しました", "Moved \(succeededIDs.count) items to Trash")
+            : L10n.t("\(succeededIDs.count)件をゴミ箱へ移し、\(failed)件は失敗しました", "Moved \(succeededIDs.count) items to Trash, \(failed) failed")
         return (succeededIDs.count, failed)
     }
 
@@ -655,25 +683,25 @@ struct ContentView: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                TextField("ファイル名で検索（拡張子を除く、スペース区切りでAND）", text: $query)
+                TextField(L10n.t("ファイル名で検索（拡張子を除く、スペース区切りでAND）", "Search by file name (without extension, space-separated AND)"), text: $query)
                     .textFieldStyle(.plain)
                     .font(.title3)
                     .focused($searchFocused)
                     .onSubmit { openSelectedOrFirst() }
                 Picker("", selection: $options.nameMatchMode) {
                     ForEach(NameMatchMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
+                        Text(mode.displayName).tag(mode)
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 220)
-                TextField("拡張子", text: $extensionQuery)
+                .frame(width: 280)
+                TextField(L10n.t("拡張子", "Extension"), text: $extensionQuery)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 90)
                     .onSubmit { openSelectedOrFirst() }
                 if model.isSearching {
                     ProgressView().controlSize(.small)
-                    Button("中止") { model.cancel() }
+                    Button(L10n.t("中止", "Cancel")) { model.cancel() }
                 }
             }
             .padding(12)
@@ -687,17 +715,17 @@ struct ContentView: View {
                     }
                 }
                 if volumes.contains(where: { !$0.isLocal }) {
-                    Toggle("ネットワーク", isOn: $includeNetwork)
+                    Toggle(L10n.t("ネットワーク", "Network"), isOn: $includeNetwork)
                 }
                 Button {
                     refreshVolumes()
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
-                .help("マウント中のボリュームを再読み込み")
+                .help(L10n.t("マウント中のボリュームを再読み込み", "Reload mounted volumes"))
                 Spacer()
-                Toggle("隠しファイル", isOn: $options.includeHidden)
-                Toggle("パスも対象", isOn: $options.matchPath)
+                Toggle(L10n.t("隠しファイル", "Hidden files"), isOn: $options.includeHidden)
+                Toggle(L10n.t("パスも対象", "Include path"), isOn: $options.matchPath)
             }
             .toggleStyle(.checkbox)
             .padding(.horizontal, 12)
@@ -746,11 +774,11 @@ struct ContentView: View {
                             }
                             .contextMenu {
                                 let items = selection.contains(item.id) ? selectedItems : [item]
-                                Button("開く") { items.forEach(open) }
-                                Button("Finderに表示") { reveal(items) }
-                                Button("パスをコピー") { copyPaths(items) }
+                                Button(L10n.t("開く", "Open")) { items.forEach(open) }
+                                Button(L10n.t("Finderに表示", "Reveal in Finder")) { reveal(items) }
+                                Button(L10n.t("パスをコピー", "Copy Path")) { copyPaths(items) }
                                 Divider()
-                                Button("削除", role: .destructive) {
+                                Button(L10n.t("削除", "Delete"), role: .destructive) {
                                     pendingDeleteItems = items
                                     showDeleteConfirmation = true
                                 }
@@ -776,23 +804,23 @@ struct ContentView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if !selection.isEmpty {
-                    Text("\(selection.count)件選択中")
+                    Text(L10n.t("\(selection.count)件選択中", "\(selection.count) selected"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("開く") { selected.forEach(open) }
+                Button(L10n.t("開く", "Open")) { selected.forEach(open) }
                     .disabled(selected.isEmpty)
-                Button("Finderに表示") { reveal(selected) }
+                Button(L10n.t("Finderに表示", "Reveal in Finder")) { reveal(selected) }
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(selected.isEmpty)
-                Button("パスをコピー") { copyPaths(selected) }
+                Button(L10n.t("パスをコピー", "Copy Path")) { copyPaths(selected) }
                     .disabled(selected.isEmpty)
                 Button(role: .destructive) {
                     pendingDeleteItems = selected
                     showDeleteConfirmation = true
                 } label: {
-                    Text("削除")
+                    Text(L10n.t("削除", "Delete"))
                 }
                 .keyboardShortcut(.delete, modifiers: .command)
                 .disabled(selected.isEmpty)
@@ -802,19 +830,19 @@ struct ContentView: View {
         }
         .frame(minWidth: 760, minHeight: 480)
         .confirmationDialog(
-            "\(pendingDeleteItems.count)件をゴミ箱へ移しますか？",
+            L10n.t("\(pendingDeleteItems.count)件をゴミ箱へ移しますか？", "Move \(pendingDeleteItems.count) items to Trash?"),
             isPresented: $showDeleteConfirmation,
             titleVisibility: .visible
         ) {
-            Button("ゴミ箱へ移す", role: .destructive) {
+            Button(L10n.t("ゴミ箱へ移す", "Move to Trash"), role: .destructive) {
                 let items = pendingDeleteItems
                 pendingDeleteItems = []
                 selection.subtract(items.map(\.id))
                 _ = model.trashItems(items)
             }
-            Button("キャンセル", role: .cancel) {}
+            Button(L10n.t("キャンセル", "Cancel"), role: .cancel) {}
         } message: {
-            Text("ネットワークボリューム上のファイルは、ゴミ箱を経由せず即座に削除される場合があります。")
+            Text(L10n.t("ネットワークボリューム上のファイルは、ゴミ箱を経由せず即座に削除される場合があります。", "Files on network volumes may be deleted immediately, bypassing the Trash."))
         }
         .onAppear {
             installDragMonitor()
@@ -924,7 +952,7 @@ struct ContentView: View {
             }
         } label: {
             HStack(spacing: 2) {
-                Text(order.rawValue)
+                Text(order.displayName)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 if sortOrder == order {
