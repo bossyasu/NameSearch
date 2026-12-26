@@ -1017,7 +1017,7 @@ struct NameSearchApp: App {
     }
 }
 
-// MARK: - Settings persistence (drafted by Qwen4, reviewed by Muse)
+// MARK: - Settings persistence
 
 struct AppSettings: Codable {
     var includeNetwork: Bool
