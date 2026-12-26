@@ -2,6 +2,94 @@
 
 <img src="icon.png" width="128" alt="NameSearch icon">
 
+A simple Mac app that searches by file name only, built out of
+frustration with Spotlight.
+
+Spotlight cannot find files that are not in its index, network volumes
+are not indexed at all, and relevance ranking gets in the way when all
+you want is to know where a file with a given name is.
+
+NameSearch keeps no index. It walks the volumes on every search, so
+results always reflect the current state, and SMB and other network
+volumes work the same as local ones. No content search, no relevance
+ranking — just names and extensions. Modern Mac disks are fast enough
+that this is plenty.
+
+## Features
+
+- Search scopes: local/removable volumes selected individually,
+  network volumes grouped under a single "Network" toggle
+- Name matching (excluding extension): contains / starts with /
+  ends with, space-separated AND, insensitive to case, width, and
+  diacritics
+- Separate extension field (exact match)
+- "Include path" toggle to also match folder names
+- "Hidden files" toggle (off by default)
+- Results stream in as they are found; editing the query cancels and
+  restarts the scan
+- Columns: Name / Path / Size / Date Modified / Kind, with centered
+  headers. Column widths resize by dragging dividers (only the left
+  column changes), column order changes by dragging headers, and both
+  persist. Minimum column width keeps the label untruncated
+- Dates always shown as `yyyy/MM/dd HH:mm`
+- Click to select, Command-click to toggle, Shift-click for a range
+  (no drag-to-select)
+- Double-click or Return to open, Command-Return to reveal in Finder,
+  copy paths
+- Drag multiple selected files to Finder or other apps: move within a
+  volume, copy across volumes, Option forces copy, Command forces
+  move (Finder semantics)
+- Move to Trash with confirmation (on network volumes this may delete
+  immediately)
+- Excluded: Trash, node_modules, .git, DerivedData, CoreSimulator,
+  the insides of apps and photo libraries (the packages themselves
+  still appear), and system areas / duplicate paths at the root of
+  the boot volume
+- Result cap of 10,000; shows scanned count, elapsed time, and the
+  number of unreadable locations
+
+## Requirements
+
+- macOS 26 or later
+- Xcode Swift toolchain to build
+
+## Build
+
+```sh
+zsh make-app.sh
+rm -rf /Applications/NameSearch.app
+cp -R NameSearch.app /Applications/
+```
+
+The app icon is generated from `icon.png` (1024x1024).
+
+## Signing and permissions
+
+With ad-hoc signing the app's identity changes on every build, so
+folder-access permissions are requested again each time. Creating a
+self-signed code-signing certificate once makes the grants survive
+rebuilds.
+
+```sh
+zsh setup-signing.sh   # first time only
+zsh make-app.sh        # signs with the certificate when present
+```
+
+No sandbox. Read access to Desktop/Documents/Downloads etc. is
+requested on first use. To read deep into ~/Library, add NameSearch
+under System Settings > Privacy & Security > Full Disk Access.
+
+Scanning SMB volumes depends on the server's response speed.
+Concurrency is capped at 8.
+
+## License
+
+MIT License. See [LICENSE](LICENSE).
+
+---
+
+
+
 Spotlightに困って作った、ファイル名だけで検索する単純なMacアプリ。
 
 Spotlightは索引に入っていないファイルを見つけられず、ネットワーク
