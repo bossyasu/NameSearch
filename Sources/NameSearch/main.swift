@@ -10,7 +10,7 @@ struct SearchItem: Identifiable, Hashable {
     let isDirectory: Bool
     let modified: Date?
     let size: Int64?
-    let volumeName: String
+    var parentPath: String { url.deletingLastPathComponent().path }
     let kind: String
     var id: String { url.path }
 }
@@ -27,7 +27,7 @@ enum SortOrder: String, CaseIterable, Identifiable {
     case name = "ファイル名"
     case size = "サイズ"
     case modified = "更新日"
-    case volume = "ボリューム名"
+    case volume = "パス"
     case kind = "種類"
     var id: String { rawValue }
 
@@ -45,12 +45,15 @@ enum SortOrder: String, CaseIterable, Identifiable {
         }
     }
 
+    /// Narrowest width at which the column label is not truncated,
+    /// including room for the sort chevron (and, for the name column,
+    /// the file icon offset).
     var minWidth: Double {
-        switch self {
-        case .name: return 80
-        case .modified: return 16
-        case .volume, .size, .kind: return 12
-        }
+        let labelWidth = (rawValue as NSString)
+            .size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width
+        let chevronAllowance: Double = 14
+        let iconOffset: Double = self == .name ? 28 : 0
+        return ceil(labelWidth) + chevronAllowance + iconOffset
     }
 }
 
@@ -79,8 +82,13 @@ enum SearchEngine {
     static let locale = Locale(identifier: "ja_JP")
 
     static func normalize(_ s: String) -> String {
-        s.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
-                  locale: locale)
+        // Fast path: folding is the main per-file cost during a scan,
+        // and plain ASCII names only need lowercasing.
+        if s.utf8.allSatisfy({ $0 < 128 }) {
+            return s.lowercased()
+        }
+        return s.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
+                         locale: locale)
     }
 
     static func normalizedExtensionFilter(_ raw: String) -> String {
@@ -117,21 +125,14 @@ enum SearchEngine {
         }
         let values = try? url.resourceValues(forKeys: [
             .isDirectoryKey, .contentModificationDateKey, .fileSizeKey,
-            .volumeLocalizedNameKey, .localizedTypeDescriptionKey
+            .localizedTypeDescriptionKey
         ])
-        let volumeName: String
-        if url.path.hasPrefix("/Volumes/") {
-            volumeName = url.pathComponents.dropFirst(2).first ?? "不明"
-        } else {
-            volumeName = values?.volumeLocalizedName ?? "内蔵"
-        }
         return SearchItem(
             url: url,
             name: name,
             isDirectory: values?.isDirectory ?? false,
             modified: values?.contentModificationDate,
             size: values?.fileSize.map(Int64.init),
-            volumeName: volumeName,
             kind: values?.localizedTypeDescription
                 ?? (url.pathExtension.isEmpty ? "書類" : url.pathExtension)
         )
@@ -201,7 +202,7 @@ enum SearchEngine {
         if !options.includeHidden { opts.insert(.skipsHiddenFiles) }
         guard let enumerator = fm.enumerator(
             at: unit,
-            includingPropertiesForKeys: [.isDirectoryKey],
+            includingPropertiesForKeys: nil,
             options: opts,
             errorHandler: { _, _ in
                 denied += 1
@@ -214,8 +215,7 @@ enum SearchEngine {
         for case let url as URL in enumerator {
             if Task.isCancelled { return }
             scanned += 1
-            if excludedDirNames.contains(url.lastPathComponent),
-               (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
+            if excludedDirNames.contains(url.lastPathComponent) {
                 enumerator.skipDescendants()
                 continue
             }
@@ -239,36 +239,44 @@ enum SearchEngine {
                 || !options.extensionFilter.trimmingCharacters(in: .whitespaces).isEmpty
         else { return }
 
-        var initialMatches: [SearchItem] = []
-        var scanned = 0
-        var denied = 0
-        var units: [URL] = []
-        for root in roots {
-            units += collectUnits(root: root, tokens: tokens, extFilter: extFilter, options: options,
-                                  into: &initialMatches, scanned: &scanned, denied: &denied)
-            if Task.isCancelled { return }
-        }
-        await onBatch(initialMatches, scanned, denied)
+        // Roots run concurrently, each with its own walk concurrency,
+        // so scanning the boot volume cannot starve network volumes.
+        await withTaskGroup(of: Void.self) { rootGroup in
+            for root in roots {
+                rootGroup.addTask {
+                    var initialMatches: [SearchItem] = []
+                    var scanned = 0
+                    var denied = 0
+                    let units = collectUnits(root: root, tokens: tokens,
+                                             extFilter: extFilter, options: options,
+                                             into: &initialMatches,
+                                             scanned: &scanned, denied: &denied)
+                    if Task.isCancelled { return }
+                    await onBatch(initialMatches, scanned, denied)
 
-        // Walk units with at most 8 in flight (SMB-friendly); a slow unit
-        // does not stall the next batch the way fixed chunks would.
-        await withTaskGroup(of: Void.self) { group in
-            var index = 0
-            while index < min(8, units.count) {
-                let unit = units[index]
-                group.addTask {
-                    await walk(unit: unit, tokens: tokens, extFilter: extFilter, options: options, onBatch: onBatch)
-                }
-                index += 1
-            }
-            for await _ in group {
-                if Task.isCancelled { group.cancelAll(); return }
-                if index < units.count {
-                    let unit = units[index]
-                    group.addTask {
-                        await walk(unit: unit, tokens: tokens, extFilter: extFilter, options: options, onBatch: onBatch)
+                    let limit = 8
+                    await withTaskGroup(of: Void.self) { group in
+                        var index = 0
+                        while index < min(limit, units.count) {
+                            let unit = units[index]
+                            group.addTask {
+                                await walk(unit: unit, tokens: tokens, extFilter: extFilter,
+                                           options: options, onBatch: onBatch)
+                            }
+                            index += 1
+                        }
+                        for await _ in group {
+                            if Task.isCancelled { group.cancelAll(); return }
+                            if index < units.count {
+                                let unit = units[index]
+                                group.addTask {
+                                    await walk(unit: unit, tokens: tokens, extFilter: extFilter,
+                                               options: options, onBatch: onBatch)
+                                }
+                                index += 1
+                            }
+                        }
                     }
-                    index += 1
                 }
             }
         }
@@ -366,7 +374,7 @@ final class SearchModel: ObservableObject {
         case .size:
             results.sort { ordered($0.size ?? -1, $1.size ?? -1) }
         case .volume:
-            sortByString(ascending) { $0.volumeName }
+            sortByString(ascending) { $0.parentPath }
         case .kind:
             sortByString(ascending) { $0.kind }
         }
@@ -457,6 +465,12 @@ func mountedVolumes() -> [VolumeInfo] {
 
 // MARK: - UI
 
+/// Row frames for mouse hit-testing. Not @Published: writing frames
+/// during scrolling must not invalidate the view tree.
+final class RowFrameStore: ObservableObject {
+    var frames: [String: CGRect] = [:]
+}
+
 struct ContentView: View {
     @StateObject private var model = SearchModel()
     @State private var query = ""
@@ -483,7 +497,7 @@ struct ContentView: View {
     @FocusState private var searchFocused: Bool
     @StateObject private var fileDragSource = FileDragSource()
     @State private var listFrame: CGRect = .zero
-    @State private var rowFrames: [String: CGRect] = [:]
+    @StateObject private var rowFrameStore = RowFrameStore()
     @State private var mouseDownPoint: NSPoint?
     @State private var pendingCollapse: String?
     @State private var selectionAnchor: String?
@@ -497,7 +511,8 @@ struct ContentView: View {
             matchPath: settings.matchPath,
             nameMatchMode: NameMatchMode(rawValue: settings.nameMatchModeRaw == "含む" ? "を含む" : settings.nameMatchModeRaw) ?? .contains
         ))
-        _sortOrder = State(initialValue: SortOrder(rawValue: settings.sortOrderRaw) ?? .modified)
+        _sortOrder = State(initialValue: SortOrder(
+            rawValue: settings.sortOrderRaw == "ボリューム名" ? "パス" : settings.sortOrderRaw) ?? .modified)
         _sortAscending = State(initialValue: settings.sortAscending)
         _savedVolumeIncluded = State(initialValue: settings.volumeIncluded)
         _nameWidth = State(initialValue: settings.nameWidth)
@@ -506,7 +521,9 @@ struct ContentView: View {
         _dateWidth = State(initialValue: settings.dateWidth)
         _trailingSpace = State(initialValue: settings.trailingSpace)
         _kindWidth = State(initialValue: settings.kindWidth)
-        let savedOrder = settings.columnOrderRaw.compactMap { SortOrder(rawValue: $0) }
+        let savedOrder = settings.columnOrderRaw.compactMap {
+            SortOrder(rawValue: $0 == "ボリューム名" ? "パス" : $0)
+        }
         let missing = SortOrder.allCases.filter { !savedOrder.contains($0) }
         _columnOrder = State(initialValue: savedOrder + missing)
     }
@@ -558,12 +575,17 @@ struct ContentView: View {
                 guard listFrame.contains(point) else { return event }
                 mouseDownPoint = point
                 pendingCollapse = nil
-                guard let id = rowFrames.first(where: { $0.value.contains(point) })?.key,
-                      let item = model.resultsByID[id] else {
+                // Hit-test only current results, in order: rowFrames can
+                // hold stale frames from a previous search at the same
+                // position, and dictionary order is arbitrary.
+                guard let item = model.results.first(where: {
+                          rowFrameStore.frames[$0.id]?.contains(point) == true
+                      }) else {
                     selection = []
                     selectionAnchor = nil
                     return event
                 }
+                let id = item.id
                 if event.clickCount == 2 {
                     selection = [id]
                     selectionAnchor = id
@@ -684,14 +706,10 @@ struct ContentView: View {
                     headerCell(column)
                     if index < columnOrder.count - 1 {
                         let next = columnOrder[index + 1]
-                        columnDivider(left: widthBinding(for: column),
-                                      right: widthBinding(for: next),
-                                      leftMin: column.minWidth, rightMin: next.minWidth)
+                        columnDivider(left: widthBinding(for: column), leftMin: column.minWidth)
                     }
                 }
-                columnDivider(left: widthBinding(for: columnOrder.last ?? .modified),
-                              right: $trailingSpace,
-                              leftMin: (columnOrder.last ?? .modified).minWidth, rightMin: 0)
+                columnDivider(left: widthBinding(for: columnOrder.last ?? .modified), leftMin: (columnOrder.last ?? .modified).minWidth)
                 Color.clear.frame(width: trailingSpace, height: 1)
             }
             .fixedSize(horizontal: true, vertical: false)
@@ -720,7 +738,7 @@ struct ContentView: View {
                                         ? Color.accentColor.opacity(0.25) : Color.clear)
                             .contentShape(Rectangle())
                             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
-                                rowFrames[item.id] = $0
+                                rowFrameStore.frames[item.id] = $0
                             }
                             .contextMenu {
                                 let items = selection.contains(item.id) ? selectedItems : [item]
@@ -738,6 +756,7 @@ struct ContentView: View {
             }
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { listFrame = $0 }
             .focusable()
+            .focusEffectDisabled()
             .onKeyPress(.upArrow) { moveSelection(by: -1); return .handled }
             .onKeyPress(.downArrow) { moveSelection(by: 1); return .handled }
             .onKeyPress(.return) {
@@ -800,7 +819,10 @@ struct ContentView: View {
             refreshVolumes()
             searchFocused = true
         }
-        .onChange(of: query) { scheduleSearch(save: false) }
+        .onChange(of: query) {
+            rowFrameStore.frames = [:]
+            scheduleSearch(save: false)
+        }
         .onChange(of: extensionQuery) { scheduleSearch(save: false) }
         .onChange(of: options.nameMatchMode) { scheduleSearch() }
         .onChange(of: volumes) { scheduleSearch() }
@@ -825,17 +847,8 @@ struct ContentView: View {
     @ViewBuilder
     private func headerCell(_ column: SortOrder) -> some View {
         Group {
-            if column == .name {
-                HStack(spacing: 8) {
-                    Color.clear.frame(width: 20, height: 1)
-                    columnHeader(column, alignment: .leading,
-                                 width: max(0, nameWidth - 28))
-                }
-                .frame(width: nameWidth, alignment: .leading)
-            } else {
-                columnHeader(column, alignment: column.alignment,
-                             width: widthBinding(for: column).wrappedValue)
-            }
+            columnHeader(column, alignment: .center,
+                         width: widthBinding(for: column).wrappedValue)
         }
         .opacity(draggingColumn == column ? 0.4 : 1)
         .simultaneousGesture(
@@ -892,10 +905,8 @@ struct ContentView: View {
         }
     }
 
-    private func columnDivider(left: Binding<Double>, right: Binding<Double>,
-                               leftMin: Double, rightMin: Double) -> some View {
-        ColumnDivider(leftWidth: left, rightWidth: right,
-                      leftMin: leftMin, rightMin: rightMin) {
+    private func columnDivider(left: Binding<Double>, leftMin: Double) -> some View {
+        ColumnDivider(leftWidth: left, leftMin: leftMin) {
             saveSettings()
         }
     }
@@ -1033,7 +1044,7 @@ struct AppSettings: Codable {
         dateWidth: Double = 150,
         trailingSpace: Double = 0,
         kindWidth: Double = 140,
-        columnOrderRaw: [String] = ["ファイル名", "ボリューム名", "サイズ", "更新日", "種類"]
+        columnOrderRaw: [String] = ["ファイル名", "パス", "サイズ", "更新日", "種類"]
     ) {
         self.includeNetwork = includeNetwork
         self.includeHidden = includeHidden
@@ -1068,7 +1079,7 @@ struct AppSettings: Codable {
         trailingSpace = try container.decodeIfPresent(Double.self, forKey: .trailingSpace) ?? 0
         kindWidth = try container.decodeIfPresent(Double.self, forKey: .kindWidth) ?? 140
         columnOrderRaw = try container.decodeIfPresent([String].self, forKey: .columnOrderRaw)
-            ?? ["ファイル名", "ボリューム名", "サイズ", "更新日", "種類"]
+            ?? ["ファイル名", "パス", "サイズ", "更新日", "種類"]
     }
 }
 
@@ -1092,28 +1103,18 @@ enum SettingsStore {
 
 // MARK: - Resizable column divider
 //
-// Columns are laid out left to right with fixed widths, so every divider
-// position is determined by the widths left of it. Dragging a divider by
-// dx exchanges width between its two neighbouring columns only:
-//
-//     leftWidth  = startLeft  + dx
-//     rightWidth = startRight - dx
-//
-// The total width never changes, so no other divider moves. dx is clamped
-// so neither column goes below its minimum. The last divider's right
-// neighbour is the trailing empty space (minimum 0).
-// Translation is measured in global coordinates; in the divider's own
-// coordinate space the origin moves as widths change, which would feed
-// back into the translation.
+// Dragging a divider changes only the width of the column immediately
+// to its left. Columns to the right keep their widths and shift with
+// the divider; the total width grows or shrinks. Translation is
+// measured in global coordinates; in the divider's own coordinate
+// space the origin moves as the width changes, which would feed back
+// into the translation.
 
 struct ColumnDivider: View {
     @Binding var leftWidth: Double
-    @Binding var rightWidth: Double
     let leftMin: Double
-    let rightMin: Double
     let onEnded: () -> Void
     @State private var startLeft: Double?
-    @State private var startRight: Double?
 
     var body: some View {
         Rectangle()
@@ -1131,20 +1132,12 @@ struct ColumnDivider: View {
             .gesture(
                 DragGesture(minimumDistance: 1, coordinateSpace: .global)
                     .onChanged { value in
-                        if startLeft == nil {
-                            startLeft = leftWidth
-                            startRight = rightWidth
-                        }
+                        if startLeft == nil { startLeft = leftWidth }
                         let startL = startLeft ?? leftWidth
-                        let startR = startRight ?? rightWidth
-                        let dx = min(startR - rightMin,
-                                     max(leftMin - startL, value.translation.width))
-                        leftWidth = startL + dx
-                        rightWidth = startR - dx
+                        leftWidth = max(leftMin, startL + value.translation.width)
                     }
                     .onEnded { _ in
                         startLeft = nil
-                        startRight = nil
                         onEnded()
                     }
             )
@@ -1231,8 +1224,10 @@ struct ResultRow: View, Equatable {
             }
             .frame(width: width, alignment: .leading)
             .clipped()
+            .help(item.name)
         case .volume:
-            caption(item.volumeName, width: width, alignment: .leading)
+            caption(item.parentPath, width: width, alignment: .leading)
+                .help(item.parentPath)
         case .size:
             caption(item.isDirectory || item.size == nil ? "—" : fileSizeString(item.size!),
                     width: width, alignment: .trailing)
