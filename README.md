@@ -1,5 +1,7 @@
 # NameSearch
 
+<img src="icon.png" width="128" alt="NameSearch icon">
+
 Spotlightに困って作った、ファイル名だけで検索する単純なMacアプリ。
 
 Spotlightは索引に入っていないファイルを見つけられず、ネットワーク
@@ -50,7 +52,7 @@ rm -rf /Applications/NameSearch.app
 cp -R NameSearch.app /Applications/
 ```
 
-`icon.png`（1024x1024）があればアプリアイコンを生成する。なければアイコンなしでビルドする。
+`icon.png`（1024x1024）からアプリアイコンを生成する。
 
 ## 署名とアクセス権
 
