@@ -1,6 +1,5 @@
 import SwiftUI
 import AppKit
-import UniformTypeIdentifiers
 
 // MARK: - Models
 
@@ -10,9 +9,11 @@ struct SearchItem: Identifiable, Hashable {
     let isDirectory: Bool
     let modified: Date?
     let size: Int64?
-    var parentPath: String { url.deletingLastPathComponent().path }
+    // Stored, not computed: id and parentPath are read per row render,
+    // per hit-test, and per sort comparison.
+    let parentPath: String
     let kind: String
-    var id: String { url.path }
+    let id: String
 }
 
 struct VolumeInfo: Identifiable, Hashable {
@@ -38,23 +39,24 @@ enum SortOrder: String, CaseIterable, Identifiable {
         }
     }
 
-    var alignment: Alignment {
-        switch self {
-        case .size, .modified: return .trailing
-        case .name, .volume, .kind: return .leading
-        }
-    }
-
     /// Narrowest width at which the column label is not truncated,
     /// including room for the sort chevron (and, for the name column,
     /// the file icon offset).
     var minWidth: Double {
-        let labelWidth = (rawValue as NSString)
-            .size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width
-        let chevronAllowance: Double = 14
-        let iconOffset: Double = self == .name ? 28 : 0
-        return ceil(labelWidth) + chevronAllowance + iconOffset
+        Self.minWidths[self] ?? 80
     }
+
+    private static let minWidths: [SortOrder: Double] = {
+        var widths: [SortOrder: Double] = [:]
+        for column in SortOrder.allCases {
+            let labelWidth = (column.rawValue as NSString)
+                .size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width
+            let chevronAllowance: Double = 14
+            let iconOffset: Double = column == .name ? 28 : 0
+            widths[column] = ceil(labelWidth) + chevronAllowance + iconOffset
+        }
+        return widths
+    }()
 }
 
 enum NameMatchMode: String, CaseIterable, Identifiable {
@@ -133,8 +135,10 @@ enum SearchEngine {
             isDirectory: values?.isDirectory ?? false,
             modified: values?.contentModificationDate,
             size: values?.fileSize.map(Int64.init),
+            parentPath: url.deletingLastPathComponent().path,
             kind: values?.localizedTypeDescription
-                ?? (url.pathExtension.isEmpty ? "書類" : url.pathExtension)
+                ?? (url.pathExtension.isEmpty ? "書類" : url.pathExtension),
+            id: url.path
         )
     }
 
@@ -646,6 +650,7 @@ struct ContentView: View {
 
     var body: some View {
         let selected = selectedItems
+        let widths = columnOrder.map { widthBinding(for: $0).wrappedValue }
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
@@ -705,7 +710,6 @@ struct ContentView: View {
                 ForEach(Array(columnOrder.enumerated()), id: \.element) { index, column in
                     headerCell(column)
                     if index < columnOrder.count - 1 {
-                        let next = columnOrder[index + 1]
                         columnDivider(left: widthBinding(for: column), leftMin: column.minWidth)
                     }
                 }
@@ -727,7 +731,7 @@ struct ContentView: View {
                 LazyVStack(spacing: 0) {
                     ForEach(model.results) { item in
                         ResultRow(item: item, columnOrder: columnOrder,
-                                  widths: columnOrder.map { widthBinding(for: $0).wrappedValue },
+                                  widths: widths,
                                   trailingSpace: trailingSpace)
                             .equatable()
                             .padding(.horizontal, 12)
@@ -978,6 +982,7 @@ struct ContentView: View {
             try? await Task.sleep(nanoseconds: 250_000_000)
             if Task.isCancelled { return }
             selection = []
+            rowFrameStore.frames = [:]
             var searchOptions = options
             searchOptions.extensionFilter = extensionQuery
             model.start(query: query, roots: roots, options: searchOptions)
@@ -1177,10 +1182,9 @@ enum IconCache {
         // Apps and packages have individual icons; everything else
         // shares one icon per extension (folders share one too).
         let ext = item.url.pathExtension.lowercased()
-        if ext == "app" || item.url.pathExtension == "photoslibrary" {
-            return NSWorkspace.shared.icon(forFile: item.url.path)
-        }
-        let key = item.isDirectory ? "<folder>" : ext
+        let key = (ext == "app" || ext == "photoslibrary")
+            ? item.id
+            : (item.isDirectory ? "<folder>" : ext)
         lock.lock()
         defer { lock.unlock() }
         if let cached = cache[key] { return cached }
