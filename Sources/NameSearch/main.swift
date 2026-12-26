@@ -1,6 +1,5 @@
 import SwiftUI
 import AppKit
-import CoreTransferable
 import UniformTypeIdentifiers
 
 // MARK: - Models
@@ -385,6 +384,11 @@ final class SearchModel: ObservableObject {
 
     /// Move items to Trash. On network volumes this may delete immediately.
     /// Returns (succeeded, failed) counts and removes succeeded items from results.
+    func removeMovedItems(ids: Set<String>) {
+        results.removeAll { ids.contains($0.id) }
+        for id in ids { resultsByID[id] = nil }
+    }
+
     func trashItems(_ items: [SearchItem]) -> (Int, Int) {
         var succeededIDs: Set<String> = []
         var failed = 0
@@ -477,6 +481,13 @@ struct ContentView: View {
     @State private var debounceTask: Task<Void, Never>?
     @State private var savedVolumeIncluded: [String: Bool]
     @FocusState private var searchFocused: Bool
+    @StateObject private var fileDragSource = FileDragSource()
+    @State private var listFrame: CGRect = .zero
+    @State private var rowFrames: [String: CGRect] = [:]
+    @State private var mouseDownPoint: NSPoint?
+    @State private var pendingCollapse: String?
+    @State private var selectionAnchor: String?
+    @State private var eventMonitor: Any?
 
     init() {
         let settings = SettingsStore.load()
@@ -510,6 +521,105 @@ struct ContentView: View {
 
     private var selectedItems: [SearchItem] {
         selection.compactMap { model.resultsByID[$0] }
+    }
+
+    private func startFileDrag(event: NSEvent) {
+        let items = selectedItems
+        guard !items.isEmpty, let view = event.window?.contentView else { return }
+        fileDragSource.onMoveEnded = { ids in
+            model.removeMovedItems(ids: ids)
+            selection = []
+        }
+        fileDragSource.begin(items: items, event: event, in: view)
+    }
+
+    /// Finder-style selection and dragging, driven by raw mouse events.
+    /// SwiftUI List's drag-to-select behaviour cannot be turned off, so
+    /// the results are a plain stack and selection is handled here:
+    /// click selects, Command-click toggles, Shift-click extends the
+    /// range, double-click opens, and dragging a selected row drags
+    /// the files. There is no rubber-band selection.
+    private func installDragMonitor() {
+        guard eventMonitor == nil else { return }
+        eventMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
+        ) { event in
+            guard let window = event.window,
+                  window == NSApp.keyWindow else { return event }
+            // SwiftUI global coordinates: origin at top-left of the
+            // content view, below the title bar.
+            guard let contentView = window.contentView else { return event }
+            let point = NSPoint(
+                x: event.locationInWindow.x - contentView.frame.origin.x,
+                y: contentView.bounds.height
+                    - (event.locationInWindow.y - contentView.frame.origin.y))
+            switch event.type {
+            case .leftMouseDown:
+                guard listFrame.contains(point) else { return event }
+                mouseDownPoint = point
+                pendingCollapse = nil
+                guard let id = rowFrames.first(where: { $0.value.contains(point) })?.key,
+                      let item = model.resultsByID[id] else {
+                    selection = []
+                    selectionAnchor = nil
+                    return event
+                }
+                if event.clickCount == 2 {
+                    selection = [id]
+                    selectionAnchor = id
+                    mouseDownPoint = nil
+                    open(item)
+                    return event
+                }
+                let flags = event.modifierFlags
+                if flags.contains(.command) {
+                    if selection.contains(id) { selection.remove(id) }
+                    else { selection.insert(id) }
+                    selectionAnchor = id
+                } else if flags.contains(.shift),
+                          let anchor = selectionAnchor,
+                          let a = model.results.firstIndex(where: { $0.id == anchor }),
+                          let b = model.results.firstIndex(where: { $0.id == id }) {
+                    selection = Set(model.results[min(a, b)...max(a, b)].map(\.id))
+                } else if selection.contains(id) {
+                    // Keep the multi-selection so it can be dragged;
+                    // collapse to this row on mouse-up if no drag happens.
+                    pendingCollapse = id
+                } else {
+                    selection = [id]
+                    selectionAnchor = id
+                }
+            case .leftMouseDragged:
+                if let start = mouseDownPoint,
+                   hypot(point.x - start.x, point.y - start.y) > 4,
+                   !selection.isEmpty {
+                    mouseDownPoint = nil
+                    pendingCollapse = nil
+                    startFileDrag(event: event)
+                }
+            case .leftMouseUp:
+                if let id = pendingCollapse {
+                    selection = [id]
+                    selectionAnchor = id
+                }
+                mouseDownPoint = nil
+                pendingCollapse = nil
+            default:
+                break
+            }
+            return event
+        }
+    }
+
+    private func moveSelection(by offset: Int) {
+        guard !model.results.isEmpty else { return }
+        let current = selectionAnchor.flatMap { anchor in
+            model.results.firstIndex { $0.id == anchor }
+        } ?? (offset > 0 ? -1 : model.results.count)
+        let next = min(max(current + offset, 0), model.results.count - 1)
+        let id = model.results[next].id
+        selection = [id]
+        selectionAnchor = id
     }
 
     var body: some View {
@@ -594,36 +704,47 @@ struct ContentView: View {
 
             Divider()
 
-            List(model.results, selection: $selection) { item in
-                ResultRow(item: item, columnOrder: columnOrder,
-                          widths: columnOrder.map { widthBinding(for: $0).wrappedValue },
-                          trailingSpace: trailingSpace)
-                    .equatable()
-                    .draggable(containerItemID: item.id)
-                    .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 12))
-            }
-            .contextMenu(forSelectionType: String.self) { ids in
-                let items = ids.compactMap { model.resultsByID[$0] }
-                Button("開く") { items.forEach(open) }
-                Button("Finderに表示") { reveal(items) }
-                Button("パスをコピー") { copyPaths(items) }
-                Divider()
-                Button("削除", role: .destructive) {
-                    pendingDeleteItems = items
-                    showDeleteConfirmation = true
+            GeometryReader { listGeometry in
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(model.results) { item in
+                        ResultRow(item: item, columnOrder: columnOrder,
+                                  widths: columnOrder.map { widthBinding(for: $0).wrappedValue },
+                                  trailingSpace: trailingSpace)
+                            .equatable()
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 2)
+                            .frame(width: listGeometry.size.width, alignment: .leading)
+                            .clipped()
+                            .background(selection.contains(item.id)
+                                        ? Color.accentColor.opacity(0.25) : Color.clear)
+                            .contentShape(Rectangle())
+                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                                rowFrames[item.id] = $0
+                            }
+                            .contextMenu {
+                                let items = selection.contains(item.id) ? selectedItems : [item]
+                                Button("開く") { items.forEach(open) }
+                                Button("Finderに表示") { reveal(items) }
+                                Button("パスをコピー") { copyPaths(items) }
+                                Divider()
+                                Button("削除", role: .destructive) {
+                                    pendingDeleteItems = items
+                                    showDeleteConfirmation = true
+                                }
+                            }
+                    }
                 }
-            } primaryAction: { ids in
-                if let id = ids.first, let item = model.resultsByID[id] {
-                    open(item)
-                }
             }
-            .dragContainer(for: DraggedFile.self) { ids in
-                ids.compactMap { model.resultsByID[$0] }
-                    .map { DraggedFile(url: $0.url) }
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { listFrame = $0 }
+            .focusable()
+            .onKeyPress(.upArrow) { moveSelection(by: -1); return .handled }
+            .onKeyPress(.downArrow) { moveSelection(by: 1); return .handled }
+            .onKeyPress(.return) {
+                if let item = selectedItems.first { open(item) }
+                return .handled
             }
-            .dragContainerSelection(Array(selection))
-            .listStyle(.plain)
-            .environment(\.defaultMinListRowHeight, 1)
+            }
 
             Divider()
 
@@ -673,6 +794,7 @@ struct ContentView: View {
             Text("ネットワークボリューム上のファイルは、ゴミ箱を経由せず即座に削除される場合があります。")
         }
         .onAppear {
+            installDragMonitor()
             model.sortOrder = sortOrder
             model.sortAscending = sortAscending
             refreshVolumes()
@@ -1134,14 +1256,43 @@ struct ResultRow: View, Equatable {
 
 // MARK: - Dragged file payload
 
-struct DraggedFile: Identifiable, Transferable {
-    let url: URL
-    var id: String { url.path }
+/// AppKit drag source so Finder applies its usual semantics:
+/// move within a volume, copy across volumes, Option forces copy,
+/// Command forces move, and the copy badge is shown by the system.
+/// Pasteboard items are plain file URLs, so receivers that only need
+/// the URL never have to materialize file contents.
+final class FileDragSource: NSObject, ObservableObject, NSDraggingSource {
+    var onMoveEnded: ((Set<String>) -> Void)?
+    private var draggedIDs: Set<String> = []
 
-    static var transferRepresentation: some TransferRepresentation {
-        FileRepresentation(exportedContentType: .item) { file in
-            SentTransferredFile(file.url, allowAccessingOriginalFile: true)
+    func begin(items: [SearchItem], event: NSEvent, in view: NSView) {
+        draggedIDs = Set(items.map(\.id))
+        let location = view.convert(event.locationInWindow, from: nil)
+        let draggingItems = items.enumerated().map { index, item -> NSDraggingItem in
+            let draggingItem = NSDraggingItem(pasteboardWriter: item.url as NSURL)
+            let icon = NSWorkspace.shared.icon(forFile: item.url.path)
+            icon.size = NSSize(width: 32, height: 32)
+            let offset = CGFloat(min(index, 4)) * 4
+            draggingItem.setDraggingFrame(
+                NSRect(x: location.x - 16 + offset, y: location.y - 16 - offset,
+                       width: 32, height: 32),
+                contents: icon)
+            return draggingItem
         }
-        ProxyRepresentation(exporting: \.url)
+        view.beginDraggingSession(with: draggingItems, event: event, source: self)
+    }
+
+    func draggingSession(_ session: NSDraggingSession,
+                         sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        [.copy, .move]
+    }
+
+    func draggingSession(_ session: NSDraggingSession,
+                         endedAt screenPoint: NSPoint,
+                         operation: NSDragOperation) {
+        if operation == .move {
+            onMoveEnded?(draggedIDs)
+        }
+        draggedIDs = []
     }
 }
