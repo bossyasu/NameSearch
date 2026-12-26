@@ -20,8 +20,8 @@ that this is plenty.
 - Search scopes: local/removable volumes selected individually,
   network volumes grouped under a single "Network" toggle
 - Name matching (excluding extension): contains / starts with /
-  ends with, space-separated AND, insensitive to case, width, and
-  diacritics
+  ends with, space-separated AND (double quotes keep spaces in one term),
+  insensitive to case, width, and diacritics
 - Separate extension field (exact match)
 - "Include path" toggle to also match folder names
 - "Hidden files" toggle (off by default)
@@ -108,7 +108,8 @@ NameSearchは索引を作らない。検索のたびにその場で走査する�
 - 検索範囲: ローカル／リムーバブルボリュームを個別に選択、
   ネットワークボリュームはまとめて「ネットワーク」として選択
 - ファイル名（拡張子を除く）の「を含む／で始まる／で終わる」、
-  スペース区切りAND、大文字小文字・全角半角・濁点の有無を吸収
+  スペース区切りAND（引用符で囲むとスペース込みで1語）、
+  大文字小文字・全角半角・濁点の有無を吸収
 - 拡張子の別枠指定（完全一致）
 - 「パスも対象」トグルでフォルダ名にも一致させる
 - 「隠しファイル」トグル（既定オフ）

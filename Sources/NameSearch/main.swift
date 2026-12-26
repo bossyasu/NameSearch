@@ -126,6 +126,29 @@ enum SearchEngine {
             .trimmingCharacters(in: CharacterSet(charactersIn: ".")))
     }
 
+    /// Split on whitespace for AND search, except inside double
+    /// quotes: "foo bar" is one token, so spaces themselves can be
+    /// searched. An unclosed quote treats the rest as one token.
+    static func tokenize(_ query: String) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        var inQuotes = false
+        for ch in query {
+            if ch == "\"" {
+                inQuotes.toggle()
+            } else if ch.isWhitespace && !inQuotes {
+                if !current.isEmpty {
+                    tokens.append(current)
+                    current = ""
+                }
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty { tokens.append(current) }
+        return tokens
+    }
+
     static func makeItem(url: URL, tokens: [String], extFilter: String,
                          options: SearchOptions) -> SearchItem? {
         let name = url.lastPathComponent
@@ -190,7 +213,8 @@ enum SearchEngine {
             for child in children {
                 if Task.isCancelled { return }
                 scanned += 1
-                if let item = makeItem(url: child, tokens: tokens, extFilter: extFilter, options: options) {
+                if !excludedDirNames.contains(child.lastPathComponent),
+                   let item = makeItem(url: child, tokens: tokens, extFilter: extFilter, options: options) {
                     matches.append(item)
                 }
                 let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
@@ -264,12 +288,9 @@ enum SearchEngine {
 
     static func search(query: String, roots: [URL], options: SearchOptions,
                        onBatch: @escaping @MainActor ([SearchItem], Int, Int) -> Void) async {
-        let tokens = query.split(whereSeparator: { $0.isWhitespace })
-            .map { normalize(String($0)) }
+        let tokens = tokenize(query).map(normalize)
         let extFilter = normalizedExtensionFilter(options.extensionFilter)
-        guard !tokens.isEmpty
-                || !options.extensionFilter.trimmingCharacters(in: .whitespaces).isEmpty
-        else { return }
+        guard !tokens.isEmpty || !extFilter.isEmpty else { return }
 
         // Roots run concurrently, each with its own walk concurrency,
         // so scanning the boot volume cannot starve network volumes.
@@ -326,6 +347,7 @@ final class SearchModel: ObservableObject {
     private(set) var resultsByID: [String: SearchItem] = [:]
 
     private var task: Task<Void, Never>?
+    private var generation = 0
     private var scannedCount = 0
     private var deniedCount = 0
     private var startTime = Date()
@@ -334,14 +356,16 @@ final class SearchModel: ObservableObject {
 
     func start(query: String, roots: [URL], options: SearchOptions) {
         task?.cancel()
+        generation += 1
+        let gen = generation
         results = []
         resultsByID = [:]
         scannedCount = 0
         deniedCount = 0
         truncated = false
         let trimmed = query.trimmingCharacters(in: .whitespaces)
-        let hasExtension = !options.extensionFilter
-            .trimmingCharacters(in: .whitespaces).isEmpty
+        let hasExtension = !SearchEngine
+            .normalizedExtensionFilter(options.extensionFilter).isEmpty
         guard (!trimmed.isEmpty || hasExtension), !roots.isEmpty else {
             isSearching = false
             statusText = roots.isEmpty ? L10n.t("検索範囲が選ばれていません", "No search scope selected") : ""
@@ -352,9 +376,10 @@ final class SearchModel: ObservableObject {
         statusText = L10n.t("検索中…", "Searching…")
         task = Task { [weak self] in
             await SearchEngine.search(query: trimmed, roots: roots, options: options) { batch, scanned, denied in
-                self?.append(batch: batch, scanned: scanned, denied: denied)
+                guard let self, self.generation == gen else { return }
+                self.append(batch: batch, scanned: scanned, denied: denied)
             }
-            guard let self, !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled, self.generation == gen else { return }
             self.isSearching = false
             self.sortResults()
             let elapsed = Date().timeIntervalSince(self.startTime)
@@ -380,6 +405,14 @@ final class SearchModel: ObservableObject {
                 task?.cancel()
                 isSearching = false
                 sortResults()
+                let elapsed = Date().timeIntervalSince(startTime)
+                var text = String(format: L10n.t("%d件 / 走査 %d件 / %.1f秒", "%d items / scanned %d / %.1fs"),
+                                  results.count, scannedCount, elapsed)
+                if deniedCount > 0 {
+                    text += L10n.t(" / 読めなかった場所 \(deniedCount)件", " / \(deniedCount) unreadable")
+                }
+                text += L10n.t(" / 上限\(SearchEngine.maxResults)件で打ち切り", " / truncated at \(SearchEngine.maxResults)")
+                statusText = text
             } else {
                 results.append(contentsOf: batch)
                 for item in batch { resultsByID[item.id] = item }
@@ -683,7 +716,7 @@ struct ContentView: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                TextField(L10n.t("ファイル名で検索（拡張子を除く、スペース区切りでAND）", "Search by file name (without extension, space-separated AND)"), text: $query)
+                TextField(L10n.t("ファイル名で検索（拡張子を除く、スペース区切りでAND、\" \"でスペースも検索）", "Search by file name (without extension, space-separated AND, quotes keep spaces)"), text: $query)
                     .textFieldStyle(.plain)
                     .font(.title3)
                     .focused($searchFocused)
@@ -771,6 +804,12 @@ struct ContentView: View {
                             .contentShape(Rectangle())
                             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
                                 rowFrameStore.frames[item.id] = $0
+                            }
+                            .onDisappear {
+                                // A scrolled-away row must not keep its
+                                // old frame: hit-testing would match the
+                                // stale position instead of the visible row.
+                                rowFrameStore.frames[item.id] = nil
                             }
                             .contextMenu {
                                 let items = selection.contains(item.id) ? selectedItems : [item]
